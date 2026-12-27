@@ -1,0 +1,363 @@
+import asyncio
+import json
+import os
+import tempfile
+import textwrap
+import time
+from pathlib import Path
+
+import edge_tts
+import numpy as np
+import requests
+from dotenv import load_dotenv
+from google import genai
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+from moviepy.editor import (
+    AudioFileClip,
+    CompositeVideoClip,
+    ImageClip,
+    VideoFileClip,
+    concatenate_videoclips,
+)
+from PIL import Image, ImageDraw, ImageFont
+
+load_dotenv()
+
+OUTPUT_DIR = Path("output")
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+VIDEO_W, VIDEO_H = 1080, 1920
+
+
+def generate_script(niche: str) -> dict:
+    """Generate a viral short-form script, visual search keywords, and social metadata using Gemini."""
+    api_key = os.environ["GEMINI_API_KEY"]
+    client = genai.Client(api_key=api_key)
+
+    prompt = f"""
+    Create one viral 30-to-40 second vertical short-form video script for the niche: "{niche}".
+    Rules:
+    - Start with a punchy 1-sentence hook that stops scrolling.
+    - Keep sentences short, clear, and conversational (around 75-95 words total).
+    - End with a quick call-to-action like "Follow for more."
+    - Provide 4 simple, visual Pexels stock video search keywords (1-2 words each, e.g., "dark city", "thinking person", "neon lights", "chess game").
+    - Return ONLY valid JSON with these exact keys:
+      {{
+        "title": "Catchy YouTube Shorts title under 70 chars #Shorts",
+        "script": "Full spoken voiceover script with no stage directions or emojis.",
+        "keywords": ["keyword1", "keyword2", "keyword3", "keyword4"],
+        "caption": "Engaging Instagram caption with 5 relevant hashtags"
+      }}
+    """
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
+
+
+async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path) -> list[dict]:
+    """Generate MP3 voiceover and word-level timestamps using free edge-tts."""
+    communicate = edge_tts.Communicate(text, voice)
+    word_timings = []
+
+    with open(audio_path, "wb") as f:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start_s = chunk["offset"] / 10_000_000
+                dur_s = chunk["duration"] / 10_000_000
+                word_timings.append({
+                    "word": chunk["text"],
+                    "start": start_s,
+                    "end": start_s + dur_s,
+                })
+    return word_timings
+
+
+def group_captions(word_timings: list[dict], words_per_chunk: int = 3) -> list[dict]:
+    """Group individual words into punchy 3-word caption chunks."""
+    chunks = []
+    for i in range(0, len(word_timings), words_per_chunk):
+        group = word_timings[i : i + words_per_chunk]
+        if not group:
+            continue
+        chunks.append({
+            "text": " ".join(w["word"] for w in group).upper(),
+            "start": group[0]["start"],
+            "end": group[-1]["end"],
+        })
+    return chunks
+
+
+def fetch_stock_videos(keywords: list[str], temp_dir: Path) -> list[Path]:
+    """Download free vertical HD stock clips from Pixabay."""
+    api_key = os.environ["PIXABAY_API_KEY"]
+    video_paths = []
+
+    for idx, kw in enumerate(keywords):
+        resp = requests.get(
+            "https://pixabay.com/api/videos/",
+            params={"key": api_key, "q": kw, "per_page": 3},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        hits = resp.json().get("hits", [])
+        if not hits:
+            continue
+
+        videos = hits[0].get("videos", {})
+        chosen_url = (
+            videos.get("medium", {}).get("url")
+            or videos.get("large", {}).get("url")
+            or videos.get("small", {}).get("url")
+        )
+        if not chosen_url:
+            continue
+
+        clip_path = temp_dir / f"clip_{idx}.mp4"
+        with requests.get(chosen_url, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(clip_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    f.write(chunk)
+        video_paths.append(clip_path)
+
+    if not video_paths:
+        raise RuntimeError("No Pixabay videos found for the generated keywords.")
+    return video_paths
+
+
+def render_caption_image(text: str) -> np.ndarray:
+    """Render bold white text with black outline onto a transparent RGBA image using Pillow."""
+    img = Image.new("RGBA", (VIDEO_W, 400), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    font = None
+    for font_path in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "arialbd.ttf",
+    ]:
+        if os.path.exists(font_path):
+            font = ImageFont.truetype(font_path, 76)
+            break
+    if font is None:
+        font = ImageFont.load_default()
+
+    wrapped = textwrap.fill(text, width=18)
+    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center")
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+    x = (VIDEO_W - text_w) // 2
+    y = (400 - text_h) // 2
+
+    # Thick black stroke for readability
+    draw.multiline_text(
+        (x, y),
+        wrapped,
+        font=font,
+        fill=(255, 255, 0, 255),
+        align="center",
+        stroke_width=6,
+        stroke_fill=(0, 0, 0, 255),
+    )
+    return np.array(img)
+
+
+def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dict], out_path: Path):
+    """Combine stock clips, voiceover, and burned-in captions into a 1080x1920 MP4."""
+    audio = AudioFileClip(str(audio_path))
+    total_dur = audio.duration
+    per_clip_dur = total_dur / len(video_paths)
+
+    clips = []
+    for p in video_paths:
+        clip = VideoFileClip(str(p)).without_audio()
+        # Loop if clip is shorter than needed
+        if clip.duration < per_clip_dur:
+            clip = clip.loop(duration=per_clip_dur)
+        else:
+            clip = clip.subclip(0, per_clip_dur)
+
+        # Resize & center-crop to 1080x1920
+        clip_ratio = clip.w / clip.h
+        target_ratio = VIDEO_W / VIDEO_H
+        if clip_ratio > target_ratio:
+            clip = clip.resize(height=VIDEO_H)
+        else:
+            clip = clip.resize(width=VIDEO_W)
+        clip = clip.crop(
+            x_center=clip.w / 2,
+            y_center=clip.h / 2,
+            width=VIDEO_W,
+            height=VIDEO_H,
+        )
+        # Slightly darken background so captions pop
+        clip = clip.fl_image(lambda frame: (frame * 0.72).astype(np.uint8))
+        clips.append(clip)
+
+    base_video = concatenate_videoclips(clips, method="compose").set_duration(total_dur)
+
+    overlay_clips = [base_video]
+    for cap in captions:
+        dur = max(0.2, cap["end"] - cap["start"])
+        img_arr = render_caption_image(cap["text"])
+        txt_clip = (
+            ImageClip(img_arr, ismask=False)
+            .set_start(cap["start"])
+            .set_duration(dur)
+            .set_position(("center", VIDEO_H * 0.58))
+        )
+        overlay_clips.append(txt_clip)
+
+    final = CompositeVideoClip(overlay_clips, size=(VIDEO_W, VIDEO_H)).set_audio(audio)
+    final.write_videofile(
+        str(out_path),
+        fps=30,
+        codec="libx264",
+        audio_codec="aac",
+        preset="medium",
+        threads=4,
+    )
+    audio.close()
+    final.close()
+
+
+def upload_to_cloudinary(video_path: Path) -> str:
+    """Upload MP4 to Cloudinary free tier to get a public URL for Instagram Graph API."""
+    cloud_name = os.environ["CLOUDINARY_CLOUD_NAME"]
+    upload_preset = os.environ["CLOUDINARY_UPLOAD_PRESET"]
+    url = f"https://api.cloudinary.com/v1_1/{cloud_name}/video/upload"
+    with open(video_path, "rb") as f:
+        resp = requests.post(
+            url,
+            data={"upload_preset": upload_preset},
+            files={"file": f},
+            timeout=180,
+        )
+    resp.raise_for_status()
+    return resp.json()["secure_url"]
+
+
+def upload_to_instagram(video_url: str, caption: str):
+    """Publish Reel directly via Meta Instagram Graph API."""
+    ig_id = os.environ["IG_ACCOUNT_ID"]
+    token = os.environ["IG_ACCESS_TOKEN"]
+
+    # 1. Create media container
+    create_resp = requests.post(
+        f"https://graph.facebook.com/v21.0/{ig_id}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": token,
+        },
+        timeout=60,
+    )
+    create_resp.raise_for_status()
+    creation_id = create_resp.json()["id"]
+
+    # 2. Poll until Instagram finishes processing the video
+    for _ in range(30):
+        status_resp = requests.get(
+            f"https://graph.facebook.com/v21.0/{creation_id}",
+            params={"fields": "status_code", "access_token": token},
+            timeout=30,
+        )
+        status_resp.raise_for_status()
+        status = status_resp.json().get("status_code")
+        if status == "FINISHED":
+            break
+        if status == "ERROR":
+            raise RuntimeError(f"Instagram container processing failed: {status_resp.json()}")
+        time.sleep(5)
+
+    # 3. Publish Reel
+    pub_resp = requests.post(
+        f"https://graph.facebook.com/v21.0/{ig_id}/media_publish",
+        data={"creation_id": creation_id, "access_token": token},
+        timeout=60,
+    )
+    pub_resp.raise_for_status()
+    print(f"[Instagram] Published Reel ID: {pub_resp.json().get('id')}")
+
+
+def upload_to_youtube(video_path: Path, title: str, description: str):
+    """Upload MP4 as a YouTube Short via YouTube Data API v3."""
+    creds = Credentials(
+        token=None,
+        refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.environ["YOUTUBE_CLIENT_ID"],
+        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+    )
+    youtube = build("youtube", "v3", credentials=creds)
+
+    body = {
+        "snippet": {
+            "title": title[:100],
+            "description": f"{description}\n\n#Shorts",
+            "categoryId": "22",  # People & Blogs
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True, mimetype="video/mp4")
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = request.execute()
+    print(f"[YouTube] Published Short ID: {response.get('id')}")
+
+
+def main():
+    niche = os.getenv("NICHE", "Psychology & Human Behavior Facts")
+    voice = os.getenv("VOICE", "en-US-AndrewNeural")
+
+    print(f"1. Generating script for niche: {niche}")
+    data = generate_script(niche)
+    print(f"   Title: {data['title']}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        audio_path = tmp_dir / "voiceover.mp3"
+        out_video = OUTPUT_DIR / "reel.mp4"
+
+        print("2. Generating voiceover + word timings (edge-tts)...")
+        timings = asyncio.run(generate_voiceover_and_timings(data["script"], voice, audio_path))
+        captions = group_captions(timings, words_per_chunk=3)
+
+        print(f"3. Fetching free HD stock clips from Pixabay for: {data['keywords']}")
+        clips = fetch_stock_videos(data["keywords"], tmp_dir)
+
+        print("4. Assembling 9:16 vertical Reel with burned-in captions...")
+        assemble_video(clips, audio_path, captions, out_video)
+        print(f"   Saved locally to: {out_video}")
+
+        # 5. Upload to Instagram Reels if configured
+        if all(os.getenv(k) for k in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_UPLOAD_PRESET", "IG_ACCOUNT_ID", "IG_ACCESS_TOKEN")):
+            print("5. Uploading to Cloudinary & publishing to Instagram Reels...")
+            public_url = upload_to_cloudinary(out_video)
+            upload_to_instagram(public_url, data["caption"])
+        else:
+            print("5. Skipping Instagram upload (set CLOUDINARY_* and IG_* secrets to enable).")
+
+        # 6. Upload to YouTube Shorts if configured
+        if all(os.getenv(k) for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")):
+            print("6. Publishing to YouTube Shorts...")
+            upload_to_youtube(out_video, data["title"], data["caption"])
+        else:
+            print("6. Skipping YouTube upload (set YOUTUBE_* secrets to enable).")
+
+
+if __name__ == "__main__":
+    main()
