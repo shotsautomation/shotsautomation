@@ -18,11 +18,13 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from moviepy.editor import (
     AudioFileClip,
+    CompositeAudioClip,
     CompositeVideoClip,
     ImageClip,
     VideoFileClip,
     concatenate_videoclips,
 )
+from moviepy.audio.fx.all import audio_loop
 from PIL import Image, ImageDraw, ImageFont
 
 if not hasattr(Image, "ANTIALIAS"):
@@ -268,19 +270,20 @@ def generate_script(
     """
 
     prompt = f"""
-    Create one viral 30-to-40 second vertical short-form video script for the niche: "{niche}".
+    Create one ultra-engaging, dopamine-releasing, adrenaline-pumping 30-to-40 second vertical short-form video script for the niche: "{niche}".
     {analytics_block}
     Rules:
-    - Start with a punchy 1-sentence hook that stops scrolling.
-    - Keep sentences short, clear, and conversational (around 75-95 words total).
-    - End with a quick call-to-action like "Follow for more."
-    - Provide 4 simple, visual Pixabay stock video search keywords (1-2 words each, e.g., "dark city", "thinking person", "neon lights", "chess game").
+    - Open with an intense, curiosity-gap 1-sentence hook that grabs attention in the first 2 seconds.
+    - Keep every sentence razor-sharp, fast-paced, and dramatic (around 80-100 words total) to maximize watch time and dopamine retention.
+    - End with a punchy twist or call-to-action like "Follow before you forget."
+    - Provide 4 dramatic, cinematic Pixabay stock video search keywords (1-2 words each) in exact chronological order matching the 4 parts of what the narrator is saying (Part 1 Hook -> Part 2 Build-up -> Part 3 Key Insight -> Part 4 Twist/Ending), so every visual scene matches the spoken words.
     - Return ONLY valid JSON with these exact keys:
       {{
         "title": "Catchy YouTube Shorts title under 70 chars #Shorts",
         "script": "Full spoken voiceover script with no stage directions or emojis.",
         "keywords": ["keyword1", "keyword2", "keyword3", "keyword4"],
-        "caption": "Engaging Instagram caption with 5 relevant hashtags"
+        "caption": "Engaging Instagram caption with 5 relevant hashtags",
+        "phonk_style": "Pick the best match for this script's energy from: Dark Drift Phonk, Brazilian Phonk, Adrenaline Trap Phonk, Slowed Atmospheric Phonk"
       }}
     """
 
@@ -303,11 +306,11 @@ def generate_script(
 
 
 async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path) -> list[dict]:
-    """Generate MP3 voiceover with edge-tts, with automatic voice retries and gTTS fallback."""
-    voices_to_try = [voice, "en-US-GuyNeural", "en-US-AriaNeural"]
+    """Generate deep/low-pitched MP3 voiceover with edge-tts, with automatic voice retries and gTTS fallback."""
+    voices_to_try = [voice, "en-US-ChristopherNeural", "en-US-GuyNeural"]
     for v in voices_to_try:
         try:
-            communicate = edge_tts.Communicate(text, v)
+            communicate = edge_tts.Communicate(text, v, pitch="-10Hz", rate="+12%")
             word_timings = []
             with open(audio_path, "wb") as f:
                 async for chunk in communicate.stream():
@@ -459,23 +462,102 @@ def render_caption_image(text: str) -> np.ndarray:
     return np.array(img)
 
 
-def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dict], out_path: Path):
-    """Combine stock clips, voiceover, and burned-in captions into a 1080x1920 MP4."""
-    audio = AudioFileClip(str(audio_path))
-    total_dur = audio.duration
+def get_background_music(temp_dir: Path, duration: float, preferred_style: str | None = None) -> Path | None:
+    """Use random custom MP3 from music/ folder if present, else auto-rotate between 4 copyright-free phonk styles."""
+    import random
+
+    music_dir = Path("music")
+    if music_dir.exists():
+        tracks = list(music_dir.glob("*.mp3")) + list(music_dir.glob("*.wav"))
+        if tracks:
+            chosen = random.choice(tracks)
+            print(f"   Using custom phonk track: {chosen.name}")
+            return chosen
+
+    # 4 distinct, 100% copyright-free phonk styles auto-rotated on every video
+    styles = [
+        {"name": "Dark Drift Phonk", "bpm": 130, "bass": [55.0, 55.0, 49.0, 65.4], "cowbell": [587.3, 659.3, 523.3, 587.3]},
+        {"name": "Brazilian Phonk", "bpm": 142, "bass": [43.7, 43.7, 51.9, 49.0], "cowbell": [698.5, 622.3, 523.3, 698.5]},
+        {"name": "Adrenaline Trap Phonk", "bpm": 146, "bass": [36.7, 43.7, 36.7, 49.0], "cowbell": [587.3, 784.0, 698.5, 587.3]},
+        {"name": "Slowed Atmospheric Phonk", "bpm": 112, "bass": [32.7, 38.9, 43.7, 32.7], "cowbell": [523.3, 466.2, 392.0, 466.2]},
+    ]
+    style = next((s for s in styles if preferred_style and s["name"].lower() in preferred_style.lower()), None) or random.choice(styles)
+    print(f"   Auto-selected phonk style for topic: {style['name']} ({style['bpm']} BPM)")
+
+    try:
+        import wave
+        sr = 44100
+        n_samples = int(sr * (duration + 1.0))
+        t = np.linspace(0, duration + 1.0, n_samples, endpoint=False)
+        beat_period = 60.0 / style["bpm"]
+        beat_idx = (t / beat_period).astype(int)
+        beat_phase = np.mod(t, beat_period)
+
+        # Punchy 808 kick + bassline that changes note every 2 beats
+        bass_notes = np.array(style["bass"])[(beat_idx // 2) % len(style["bass"])]
+        kick_env = np.exp(-beat_phase * 7.0)
+        kick_freq = bass_notes + 32.0 * np.exp(-beat_phase * 24.0)
+        kick = 0.72 * kick_env * np.sin(2 * np.pi * kick_freq * beat_phase)
+
+        # Signature phonk cowbell melody on off-beats
+        cb_notes = np.array(style["cowbell"])[beat_idx % len(style["cowbell"])]
+        half_phase = np.mod(t + beat_period / 2, beat_period)
+        cb_env = np.exp(-half_phase * 22.0)
+        cowbell = 0.16 * cb_env * (
+            np.sin(2 * np.pi * cb_notes * half_phase)
+            + 0.45 * np.sin(2 * np.pi * (cb_notes * 1.48) * half_phase)
+        )
+
+        # Dark atmospheric minor sub-pad
+        pad = 0.16 * (
+            np.sin(2 * np.pi * style["bass"][0] * t)
+            + 0.6 * np.sin(2 * np.pi * (style["bass"][0] * 1.189) * t)
+        )
+
+        mix = np.clip(kick + cowbell + pad, -0.95, 0.95)
+        pcm = (mix * 32767).astype(np.int16)
+        wav_path = temp_dir / "bg_phonk.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        return wav_path
+    except Exception as e:
+        print(f"   Skipping background music (safe fallback): {e}")
+        return None
+
+
+def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dict], out_path: Path, phonk_style: str | None = None):
+    """Combine stock clips, voiceover, low-volume background music, and burned-in captions into a 1080x1920 MP4."""
+    voice_audio = AudioFileClip(str(audio_path))
+    total_dur = voice_audio.duration
+    bg_music_path = get_background_music(audio_path.parent, total_dur, preferred_style=phonk_style)
+    if bg_music_path:
+        bg_clip = AudioFileClip(str(bg_music_path))
+        if bg_clip.duration < total_dur:
+            bg_clip = audio_loop(bg_clip, duration=total_dur)
+        else:
+            bg_clip = bg_clip.subclip(0, total_dur)
+        bg_clip = bg_clip.volumex(0.14)
+        audio = CompositeAudioClip([voice_audio, bg_clip]).set_duration(total_dur)
+    else:
+        audio = voice_audio
     per_clip_dur = total_dur / len(video_paths)
 
     clips = []
-    for p in video_paths:
+    overlap = 0.35
+    for idx, p in enumerate(video_paths):
         clip = VideoFileClip(str(p)).without_audio()
+        needed_dur = per_clip_dur + (overlap if idx > 0 else 0)
         # Loop if clip is shorter than needed
-        if clip.duration < per_clip_dur:
-            clip = clip.loop(duration=per_clip_dur)
+        if clip.duration < needed_dur:
+            clip = clip.loop(duration=needed_dur)
         else:
-            clip = clip.subclip(0, per_clip_dur)
+            clip = clip.subclip(0, needed_dur)
 
-        # Resize & center-crop to 1080x1920 safely
-        scale = max(VIDEO_W / clip.w, VIDEO_H / clip.h)
+        # Resize & center-crop to 1080x1920 safely, then add alternating smooth Ken Burns zoom animation
+        scale = max(VIDEO_W / clip.w, VIDEO_H / clip.h) * 1.12
         clip = clip.resize(scale)
         clip = clip.crop(
             x_center=clip.w / 2,
@@ -483,11 +565,22 @@ def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dic
             width=VIDEO_W,
             height=VIDEO_H,
         )
-        # Slightly darken background so captions pop
+        if idx % 2 == 0:
+            clip = clip.resize(lambda t: 1.0 + 0.03 * t)
+        else:
+            clip = clip.resize(lambda t, d=needed_dur: 1.0 + 0.03 * max(0.0, d - t))
+        clip = clip.crop(
+            x_center=VIDEO_W / 2,
+            y_center=VIDEO_H / 2,
+            width=VIDEO_W,
+            height=VIDEO_H,
+        )
         clip = clip.fl_image(lambda frame: (frame * 0.72).astype(np.uint8))
+        if idx > 0:
+            clip = clip.crossfadein(overlap)
         clips.append(clip)
 
-    base_video = concatenate_videoclips(clips, method="compose").set_duration(total_dur)
+    base_video = concatenate_videoclips(clips, method="compose", padding=-overlap).set_duration(total_dur)
 
     overlay_clips = [base_video]
     for cap in captions:
@@ -497,6 +590,7 @@ def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dic
             ImageClip(img_arr, ismask=False)
             .set_start(cap["start"])
             .set_duration(dur)
+            .resize(lambda t: min(1.0, 0.88 + 1.2 * t))
             .set_position(("center", VIDEO_H * 0.58))
         )
         overlay_clips.append(txt_clip)
@@ -526,7 +620,8 @@ def upload_to_cloudinary(video_path: Path) -> str:
             files={"file": f},
             timeout=180,
         )
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(f"Cloudinary upload failed ({resp.status_code}): {resp.text}")
     return resp.json()["secure_url"]
 
 
@@ -548,7 +643,8 @@ def upload_to_instagram(video_url: str, caption: str):
         },
         timeout=60,
     )
-    create_resp.raise_for_status()
+    if not create_resp.ok:
+        raise RuntimeError(f"Instagram media creation failed ({create_resp.status_code}): {create_resp.text}")
     creation_id = create_resp.json()["id"]
 
     # 2. Poll until Instagram finishes processing the video
@@ -629,20 +725,23 @@ def main():
 
         print("2. Generating voiceover + word timings (edge-tts)...")
         timings = asyncio.run(generate_voiceover_and_timings(data["script"], voice, audio_path))
-        captions = group_captions(timings, words_per_chunk=3)
+        captions = group_captions(timings, words_per_chunk=2)
 
         print(f"3. Fetching free HD stock clips from Pixabay for: {data['keywords']}")
         clips = fetch_stock_videos(data["keywords"], tmp_dir)
 
         print("4. Assembling 9:16 vertical Reel with burned-in captions...")
-        assemble_video(clips, audio_path, captions, out_video)
+        assemble_video(clips, audio_path, captions, out_video, phonk_style=data.get("phonk_style"))
         print(f"   Saved locally to: {out_video}")
 
         # 5. Upload to Instagram Reels if configured
         if all(os.getenv(k) for k in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_UPLOAD_PRESET", "IG_ACCOUNT_ID", "IG_ACCESS_TOKEN")):
             print("5. Uploading to Cloudinary & publishing to Instagram Reels...")
-            public_url = upload_to_cloudinary(out_video)
-            upload_to_instagram(public_url, data["caption"])
+            try:
+                public_url = upload_to_cloudinary(out_video)
+                upload_to_instagram(public_url, data["caption"])
+            except Exception as e:
+                print(f"   [Instagram Error] {e}")
         else:
             print("5. Skipping Instagram upload (set CLOUDINARY_* and IG_* secrets to enable).")
 
