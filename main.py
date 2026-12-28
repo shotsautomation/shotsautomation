@@ -580,7 +580,7 @@ def assemble_video(
             bg_clip = audio_loop(bg_clip, duration=total_dur)
         else:
             bg_clip = bg_clip.subclip(0, total_dur)
-        bg_clip = bg_clip.volumex(0.50).audio_fadein(0.35).audio_fadeout(0.55)
+        bg_clip = bg_clip.volumex(0.15).audio_fadein(0.35).audio_fadeout(0.55)
         audio = CompositeAudioClip([voice_audio, bg_clip]).set_duration(total_dur)
     else:
         audio = voice_audio
