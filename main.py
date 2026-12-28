@@ -1,7 +1,9 @@
 import asyncio
 import datetime
 import json
+import math
 import os
+import random
 import tempfile
 import textwrap
 import time
@@ -36,6 +38,18 @@ OUTPUT_DIR = Path("output")
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 VIDEO_W, VIDEO_H = 1080, 1920
+
+# Rotates automatically across viral Psychology + Trending Humor themes; Anime style appears selectively (~25% of Reels)
+TOPIC_THEMES = [
+    ("Psychology & Trending Relatable Dark Humor", False),
+    ("Funny Human Behavior & Weird Brain Glitches", False),
+    ("Dark Psychology Mind Tricks with Sharp Witty Punchlines", False),
+    ("Anime-Style Psychology & Trending Relatable Humor", True),
+    ("Unspoken Social Rules & Hilarious Overthinking Truths", False),
+    ("Power Dynamics & Savage Psychological Comebacks", False),
+    ("Anime Villain Psychology & Funny Mind Games", True),
+    ("Cognitive Biases & Hilarious Everyday Mental Traps", False),
+]
 
 
 def _ig_graph_base(token: str) -> str:
@@ -244,10 +258,20 @@ def log_channel_growth() -> dict:
     return snapshot
 
 
+def list_custom_music_files() -> list[str]:
+    """Recursively list all custom MP3/WAV files inside music/ (including any subfolders)."""
+    music_dir = Path("music")
+    if not music_dir.exists():
+        return []
+    files = [p for p in list(music_dir.rglob("*.mp3")) + list(music_dir.rglob("*.wav")) if p.is_file()]
+    return sorted([p.name for p in files])
+
+
 def generate_script(
     niche: str,
     top_performers: list[str] | None = None,
     trending_topics: list[str] | None = None,
+    music_files: list[str] | None = None,
 ) -> dict:
     """Generate a viral short-form script using Gemini, guided by channel performance and live trends."""
     api_key = os.environ["GEMINI_API_KEY"]
@@ -269,6 +293,12 @@ def generate_script(
     Use these live viral trends as inspiration so today's video rides current viewer demand.
     """
 
+    music_instruction = (
+        f"Pick the single best matching filename for this script's mood from this exact list: {music_files}"
+        if music_files
+        else "Pick the best mood match for this script from: dark, aggressive, adrenaline, slowed"
+    )
+
     prompt = f"""
     Create one ultra-engaging, dopamine-releasing, adrenaline-pumping 30-to-40 second vertical short-form video script for the niche: "{niche}".
     {analytics_block}
@@ -276,14 +306,14 @@ def generate_script(
     - Open with an intense, curiosity-gap 1-sentence hook that grabs attention in the first 2 seconds.
     - Keep every sentence razor-sharp, fast-paced, and dramatic (around 80-100 words total) to maximize watch time and dopamine retention.
     - End with a punchy twist or call-to-action like "Follow before you forget."
-    - Provide 4 dramatic, cinematic Pixabay stock video search keywords (1-2 words each) in exact chronological order matching the 4 parts of what the narrator is saying (Part 1 Hook -> Part 2 Build-up -> Part 3 Key Insight -> Part 4 Twist/Ending), so every visual scene matches the spoken words.
+    - Provide 6 dramatic, high-energy Pixabay stock video search keywords (1-2 words each) in exact chronological order matching the flow of what the narrator is saying, so the visuals cut rapidly and match the spoken words.
     - Return ONLY valid JSON with these exact keys:
       {{
         "title": "Catchy YouTube Shorts title under 70 chars #Shorts",
         "script": "Full spoken voiceover script with no stage directions or emojis.",
         "keywords": ["keyword1", "keyword2", "keyword3", "keyword4"],
         "caption": "Engaging Instagram caption with 5 relevant hashtags",
-        "phonk_style": "Pick the best match for this script's energy from: Dark Drift Phonk, Brazilian Phonk, Adrenaline Trap Phonk, Slowed Atmospheric Phonk"
+        "phonk_style": "{music_instruction}"
       }}
     """
 
@@ -368,23 +398,44 @@ def group_captions(word_timings: list[dict], words_per_chunk: int = 3) -> list[d
     return chunks
 
 
-def fetch_stock_videos(keywords: list[str], temp_dir: Path) -> list[Path]:
-    """Download free vertical HD stock clips from Pixabay."""
+def fetch_stock_videos(keywords: list[str], temp_dir: Path, is_anime: bool = False) -> list[Path]:
+    """Download free animated/cinematic HD clips from Pixabay (plus local anime_clips/ on selective anime Reels)."""
     api_key = os.environ["PIXABAY_API_KEY"]
     video_paths = []
 
+    # On selective anime Reels, use custom clips from anime_clips/ folder first if the user added any
+    if is_anime:
+        anime_dir = Path("anime_clips")
+        if anime_dir.exists():
+            local_clips = list(anime_dir.glob("*.mp4")) + list(anime_dir.glob("*.mov"))
+            if local_clips:
+                random.shuffle(local_clips)
+                chosen_local = local_clips[:6]
+                print(f"   Using {len(chosen_local)} custom anime clips from anime_clips/ folder.")
+                return chosen_local
+
     for idx, kw in enumerate(keywords):
-        resp = requests.get(
-            "https://pixabay.com/api/videos/",
-            params={"key": api_key, "q": kw, "per_page": 3},
-            timeout=30,
+        search_queries = (
+            [(f"anime {kw}", "animation"), (kw, "animation"), ("anime cyberpunk", "animation"), (kw, "all")]
+            if is_anime
+            else [(kw, "animation"), (kw, "all")]
         )
-        resp.raise_for_status()
-        hits = resp.json().get("hits", [])
+        hits = []
+        for q, vtype in search_queries:
+            resp = requests.get(
+                "https://pixabay.com/api/videos/",
+                params={"key": api_key, "q": q, "video_type": vtype, "per_page": 5},
+                timeout=30,
+            )
+            if resp.ok:
+                hits = resp.json().get("hits", [])
+                if hits:
+                    break
         if not hits:
             continue
 
-        videos = hits[0].get("videos", {})
+        hit = random.choice(hits[:3])
+        videos = hit.get("videos", {})
         chosen_url = (
             videos.get("medium", {}).get("url")
             or videos.get("large", {}).get("url")
@@ -402,14 +453,14 @@ def fetch_stock_videos(keywords: list[str], temp_dir: Path) -> list[Path]:
         video_paths.append(clip_path)
 
     if not video_paths:
-        # Fallback to a guaranteed-available Pixabay query
+        fallback_q = "anime neon" if is_anime else "abstract animation"
         resp = requests.get(
             "https://pixabay.com/api/videos/",
-            params={"key": api_key, "q": "abstract", "per_page": 3},
+            params={"key": api_key, "q": fallback_q, "video_type": "animation", "per_page": 4},
             timeout=30,
         )
         resp.raise_for_status()
-        for idx, hit in enumerate(resp.json().get("hits", [])[:2]):
+        for idx, hit in enumerate(resp.json().get("hits", [])[:3]):
             vids = hit.get("videos", {})
             u = vids.get("medium", {}).get("url") or vids.get("small", {}).get("url")
             if u:
@@ -449,12 +500,21 @@ def render_caption_image(text: str) -> np.ndarray:
     x = (VIDEO_W - text_w) // 2
     y = (400 - text_h) // 2
 
-    # Thick black stroke for readability
+    # 3D drop shadow + thick black stroke for depth and pop
+    draw.multiline_text(
+        (x + 6, y + 8),
+        wrapped,
+        font=font,
+        fill=(0, 0, 0, 190),
+        align="center",
+        stroke_width=8,
+        stroke_fill=(0, 0, 0, 190),
+    )
     draw.multiline_text(
         (x, y),
         wrapped,
         font=font,
-        fill=(255, 255, 0, 255),
+        fill=(255, 235, 0, 255),
         align="center",
         stroke_width=6,
         stroke_fill=(0, 0, 0, 255),
@@ -463,26 +523,26 @@ def render_caption_image(text: str) -> np.ndarray:
 
 
 def get_background_music(temp_dir: Path, duration: float, preferred_style: str | None = None) -> Path | None:
-    """Use random custom MP3 from music/ folder if present, else auto-rotate between 4 copyright-free phonk styles."""
-    import random
-
+    """Recursively find custom MP3/WAV files inside music/ (including subfolders like music/darkaggressiveadrenalineslowed.mp3/)."""
     music_dir = Path("music")
+    mood = (preferred_style or "").strip().lower()
     if music_dir.exists():
-        tracks = list(music_dir.glob("*.mp3")) + list(music_dir.glob("*.wav"))
+        tracks = [p for p in list(music_dir.rglob("*.mp3")) + list(music_dir.rglob("*.wav")) if p.is_file()]
         if tracks:
-            chosen = random.choice(tracks)
-            print(f"   Using custom phonk track: {chosen.name}")
+            exact = [t for t in tracks if mood and (mood == t.name.lower() or mood in t.stem.lower())]
+            chosen = random.choice(exact) if exact else random.choice(tracks)
+            print(f"   Using custom phonk track: {chosen}")
             return chosen
 
-    # 4 distinct, 100% copyright-free phonk styles auto-rotated on every video
+    # 4 distinct, 100% copyright-free phonk styles matched by mood if music/ folder is empty
     styles = [
-        {"name": "Dark Drift Phonk", "bpm": 130, "bass": [55.0, 55.0, 49.0, 65.4], "cowbell": [587.3, 659.3, 523.3, 587.3]},
-        {"name": "Brazilian Phonk", "bpm": 142, "bass": [43.7, 43.7, 51.9, 49.0], "cowbell": [698.5, 622.3, 523.3, 698.5]},
-        {"name": "Adrenaline Trap Phonk", "bpm": 146, "bass": [36.7, 43.7, 36.7, 49.0], "cowbell": [587.3, 784.0, 698.5, 587.3]},
-        {"name": "Slowed Atmospheric Phonk", "bpm": 112, "bass": [32.7, 38.9, 43.7, 32.7], "cowbell": [523.3, 466.2, 392.0, 466.2]},
+        {"name": "dark", "bpm": 130, "bass": [55.0, 55.0, 49.0, 65.4], "cowbell": [587.3, 659.3, 523.3, 587.3]},
+        {"name": "aggressive", "bpm": 142, "bass": [43.7, 43.7, 51.9, 49.0], "cowbell": [698.5, 622.3, 523.3, 698.5]},
+        {"name": "adrenaline", "bpm": 146, "bass": [36.7, 43.7, 36.7, 49.0], "cowbell": [587.3, 784.0, 698.5, 587.3]},
+        {"name": "slowed", "bpm": 112, "bass": [32.7, 38.9, 43.7, 32.7], "cowbell": [523.3, 466.2, 392.0, 466.2]},
     ]
-    style = next((s for s in styles if preferred_style and s["name"].lower() in preferred_style.lower()), None) or random.choice(styles)
-    print(f"   Auto-selected phonk style for topic: {style['name']} ({style['bpm']} BPM)")
+    style = next((s for s in styles if mood and s["name"] in mood), None) or random.choice(styles)
+    print(f"   Auto-selected phonk mood: {style['name']} ({style['bpm']} BPM)")
 
     try:
         import wave
@@ -528,36 +588,54 @@ def get_background_music(temp_dir: Path, duration: float, preferred_style: str |
         return None
 
 
-def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dict], out_path: Path, phonk_style: str | None = None):
-    """Combine stock clips, voiceover, low-volume background music, and burned-in captions into a 1080x1920 MP4."""
+def assemble_video(
+    video_paths: list[Path],
+    audio_path: Path,
+    captions: list[dict],
+    out_path: Path,
+    phonk_style: str | None = None,
+    is_anime: bool = False,
+):
+    """Combine animated/anime clips, voiceover, beat-synced 45% phonk track, and butter-smooth eased transitions."""
     voice_audio = AudioFileClip(str(audio_path))
     total_dur = voice_audio.duration
     bg_music_path = get_background_music(audio_path.parent, total_dur, preferred_style=phonk_style)
     if bg_music_path:
         bg_clip = AudioFileClip(str(bg_music_path))
-        if bg_clip.duration < total_dur:
+        if bg_clip.duration > total_dur + 4.0:
+            # Automatically start from a fresh drop/section on each video for variety
+            max_start = bg_clip.duration - total_dur - 1.0
+            start_at = random.uniform(0.0, max_start)
+            bg_clip = bg_clip.subclip(start_at, start_at + total_dur)
+        elif bg_clip.duration < total_dur:
             bg_clip = audio_loop(bg_clip, duration=total_dur)
         else:
             bg_clip = bg_clip.subclip(0, total_dur)
-        bg_clip = bg_clip.volumex(0.14)
+        bg_clip = bg_clip.volumex(0.45).audio_fadein(0.35).audio_fadeout(0.55)
         audio = CompositeAudioClip([voice_audio, bg_clip]).set_duration(total_dur)
     else:
         audio = voice_audio
+
+    # Pre-compute smooth radial vignette mask for cinematic visual depth
+    yy, xx = np.ogrid[:VIDEO_H, :VIDEO_W]
+    cx, cy = VIDEO_W / 2.0, VIDEO_H / 2.0
+    dist = np.sqrt(((xx - cx) / cx) ** 2 + ((yy - cy) / cy) ** 2)
+    vignette = np.clip(0.84 - 0.32 * (dist ** 1.6), 0.42, 0.84)[..., None]
+
     per_clip_dur = total_dur / len(video_paths)
+    overlap = 0.28 if is_anime else 0.40
 
     clips = []
-    overlap = 0.35
     for idx, p in enumerate(video_paths):
         clip = VideoFileClip(str(p)).without_audio()
         needed_dur = per_clip_dur + (overlap if idx > 0 else 0)
-        # Loop if clip is shorter than needed
         if clip.duration < needed_dur:
             clip = clip.loop(duration=needed_dur)
         else:
             clip = clip.subclip(0, needed_dur)
 
-        # Resize & center-crop to 1080x1920 safely, then add alternating smooth Ken Burns zoom animation
-        scale = max(VIDEO_W / clip.w, VIDEO_H / clip.h) * 1.12
+        # Resize & center-crop to 1080x1920, then apply butter-smooth cosine-eased zoom + cinematic depth vignette
+        scale = max(VIDEO_W / clip.w, VIDEO_H / clip.h)
         clip = clip.resize(scale)
         clip = clip.crop(
             x_center=clip.w / 2,
@@ -565,17 +643,22 @@ def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dic
             width=VIDEO_W,
             height=VIDEO_H,
         )
-        if idx % 2 == 0:
-            clip = clip.resize(lambda t: 1.0 + 0.03 * t)
-        else:
-            clip = clip.resize(lambda t, d=needed_dur: 1.0 + 0.03 * max(0.0, d - t))
-        clip = clip.crop(
-            x_center=VIDEO_W / 2,
-            y_center=VIDEO_H / 2,
-            width=VIDEO_W,
-            height=VIDEO_H,
-        )
-        clip = clip.fl_image(lambda frame: (frame * 0.72).astype(np.uint8))
+        zoom_depth = 0.14 if is_anime else 0.10
+        zoom_in = idx % 2 == 0
+
+        def apply_motion_and_depth(get_frame, t, d=needed_dur, z=zoom_depth, zin=zoom_in, v=vignette):
+            frame = get_frame(t)
+            prog = min(1.0, max(0.0, t / max(0.1, d)))
+            eased = 0.5 * (1.0 - math.cos(math.pi * prog))
+            zf = 1.0 + z * (eased if zin else (1.0 - eased))
+            h, w = frame.shape[:2]
+            nh, nw = int(h / zf), int(w / zf)
+            y0, x0 = (h - nh) // 2, (w - nw) // 2
+            cropped = frame[y0 : y0 + nh, x0 : x0 + nw]
+            pil_img = Image.fromarray(cropped).resize((VIDEO_W, VIDEO_H), Image.BILINEAR)
+            return (np.array(pil_img) * v).astype(np.uint8)
+
+        clip = clip.fl(apply_motion_and_depth)
         if idx > 0:
             clip = clip.crossfadein(overlap)
         clips.append(clip)
@@ -590,7 +673,7 @@ def assemble_video(video_paths: list[Path], audio_path: Path, captions: list[dic
             ImageClip(img_arr, ismask=False)
             .set_start(cap["start"])
             .set_duration(dur)
-            .resize(lambda t: min(1.0, 0.88 + 1.2 * t))
+            .crossfadein(min(0.10, dur / 3.0))
             .set_position(("center", VIDEO_H * 0.58))
         )
         overlay_clips.append(txt_clip)
@@ -702,10 +785,15 @@ def upload_to_youtube(video_path: Path, title: str, description: str):
 
 
 def main():
-    niche = os.getenv("NICHE", "Psychology & Human Behavior Facts")
+    base_niche = os.getenv("NICHE", "").strip()
+    if base_niche and base_niche != "Psychology & Human Behavior Facts":
+        niche, is_anime = base_niche, False
+    else:
+        niche, is_anime = random.choice(TOPIC_THEMES)
     voice = os.getenv("VOICE", "en-US-AndrewNeural")
 
-    print("0. Tracking channel growth, last 10 videos' views, and live trending topics...")
+    print(f"0. Selected today's theme: {niche} (anime_mode={is_anime})")
+    print("   Tracking channel growth, last 10 videos' views, and live trending topics...")
     log_channel_growth()
     top_performers = fetch_top_performers()
     trending_topics = fetch_trending_topics(niche)
@@ -714,8 +802,9 @@ def main():
     if trending_topics:
         print(f"   Found {len(trending_topics)} live trending topics in '{niche}'.")
 
-    print(f"1. Generating script for niche: {niche}")
-    data = generate_script(niche, top_performers=top_performers, trending_topics=trending_topics)
+    music_files = list_custom_music_files()
+    print(f"1. Generating script for theme: {niche}")
+    data = generate_script(niche, top_performers=top_performers, trending_topics=trending_topics, music_files=music_files)
     print(f"   Title: {data['title']}")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -727,11 +816,11 @@ def main():
         timings = asyncio.run(generate_voiceover_and_timings(data["script"], voice, audio_path))
         captions = group_captions(timings, words_per_chunk=2)
 
-        print(f"3. Fetching free HD stock clips from Pixabay for: {data['keywords']}")
-        clips = fetch_stock_videos(data["keywords"], tmp_dir)
+        print(f"3. Fetching animated/HD clips from Pixabay (anime_mode={is_anime}) for: {data['keywords']}")
+        clips = fetch_stock_videos(data["keywords"], tmp_dir, is_anime=is_anime)
 
-        print("4. Assembling 9:16 vertical Reel with burned-in captions...")
-        assemble_video(clips, audio_path, captions, out_video, phonk_style=data.get("phonk_style"))
+        print("4. Assembling 9:16 vertical Reel with smooth eased transitions, depth vignette, and 45% phonk...")
+        assemble_video(clips, audio_path, captions, out_video, phonk_style=data.get("phonk_style"), is_anime=is_anime)
         print(f"   Saved locally to: {out_video}")
 
         # 5. Upload to Instagram Reels if configured
