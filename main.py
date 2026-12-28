@@ -354,9 +354,8 @@ def _estimate_word_timings(text: str, total_dur: float) -> list[dict]:
         pause = 5.0 if w.endswith((".", "!", "?")) else (2.5 if w.endswith((",", ";", ":")) else 0.0)
         weights.append(base + pause)
     total_w = sum(weights)
-    # Slight 0.12s lead-in so captions never appear ahead of spoken audio
-    usable_dur = max(0.5, total_dur - 0.18)
-    cursor = 0.12
+    usable_dur = max(0.3, total_dur - 0.10)
+    cursor = 0.06
     timings = []
     for w, wt in zip(words, weights):
         dur = usable_dur * (wt / total_w)
@@ -653,7 +652,7 @@ def assemble_video(
             bg_clip = audio_loop(bg_clip, duration=total_dur)
         else:
             bg_clip = bg_clip.subclip(0, total_dur)
-        bg_clip = bg_clip.volumex(0.13).audio_fadein(0.35).audio_fadeout(0.55)
+        bg_clip = bg_clip.volumex(0.06).audio_fadein(0.35).audio_fadeout(0.55)
         audio = CompositeAudioClip([voice_audio, bg_clip]).set_duration(total_dur)
     else:
         audio = voice_audio
