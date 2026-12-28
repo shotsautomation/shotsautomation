@@ -284,12 +284,22 @@ def generate_script(
       }}
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    last_err = None
+    for attempt in range(3):
+        for model_name in models_to_try:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                )
+                return json.loads(response.text)
+            except Exception as e:
+                last_err = e
+                print(f"   Gemini {model_name} temporary error (attempt {attempt + 1}): {e}")
+        time.sleep(10 * (attempt + 1))
+    raise RuntimeError(f"Gemini script generation failed after retries: {last_err}")
 
 
 async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path) -> list[dict]:
