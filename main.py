@@ -39,15 +39,13 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 VIDEO_W, VIDEO_H = 1080, 1920
 
-# Rotates automatically across viral Psychology + Trending Humor themes; Anime style appears selectively (~25% of Reels)
+# Rotates automatically across viral Psychology + Trending Humor themes
 TOPIC_THEMES = [
     ("Psychology & Trending Relatable Dark Humor", False),
     ("Funny Human Behavior & Weird Brain Glitches", False),
     ("Dark Psychology Mind Tricks with Sharp Witty Punchlines", False),
-    ("Anime-Style Psychology & Trending Relatable Humor", True),
     ("Unspoken Social Rules & Hilarious Overthinking Truths", False),
     ("Power Dynamics & Savage Psychological Comebacks", False),
-    ("Anime Villain Psychology & Funny Mind Games", True),
     ("Cognitive Biases & Hilarious Everyday Mental Traps", False),
 ]
 
@@ -335,8 +333,30 @@ def generate_script(
     raise RuntimeError(f"Gemini script generation failed after retries: {last_err}")
 
 
+def _estimate_word_timings(text: str, total_dur: float) -> list[dict]:
+    """Compute realistic punctuation- and length-weighted word timings synced to total_dur."""
+    words = text.split()
+    if not words:
+        return []
+    weights = []
+    for w in words:
+        base = max(2, len(w.strip(".,!?;:\"'")))
+        pause = 5.0 if w.endswith((".", "!", "?")) else (2.5 if w.endswith((",", ";", ":")) else 0.0)
+        weights.append(base + pause)
+    total_w = sum(weights)
+    # Slight 0.12s lead-in so captions never appear ahead of spoken audio
+    usable_dur = max(0.5, total_dur - 0.18)
+    cursor = 0.12
+    timings = []
+    for w, wt in zip(words, weights):
+        dur = usable_dur * (wt / total_w)
+        timings.append({"word": w, "start": cursor, "end": cursor + dur})
+        cursor += dur
+    return timings
+
+
 async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path) -> list[dict]:
-    """Generate deep/low-pitched MP3 voiceover with edge-tts, with automatic voice retries and gTTS fallback."""
+    """Generate deep/low-pitched MP3 voiceover with edge-tts, with exact audio-synced timings and gTTS fallback."""
     voices_to_try = [voice, "en-US-ChristopherNeural", "en-US-GuyNeural"]
     for v in voices_to_try:
         try:
@@ -355,16 +375,18 @@ async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path
                             "end": start_s + dur_s,
                         })
             if audio_path.exists() and audio_path.stat().st_size > 1000:
+                audio = AudioFileClip(str(audio_path))
+                total_dur = audio.duration
+                audio.close()
                 if not word_timings:
-                    audio = AudioFileClip(str(audio_path))
-                    total_dur = audio.duration
-                    audio.close()
-                    words = text.split()
-                    per_word = total_dur / max(1, len(words))
-                    word_timings = [
-                        {"word": w, "start": i * per_word, "end": (i + 1) * per_word}
-                        for i, w in enumerate(words)
-                    ]
+                    return _estimate_word_timings(text, total_dur)
+                # Normalize edge-tts timestamps to match exact MP3 duration so captions never drift ahead
+                last_end = max(w["end"] for w in word_timings)
+                if last_end > 0 and abs(last_end - total_dur) > 0.25:
+                    ratio = total_dur / last_end
+                    for w in word_timings:
+                        w["start"] *= ratio
+                        w["end"] *= ratio
                 return word_timings
         except Exception as e:
             print(f"   edge-tts voice {v} failed ({e}), trying fallback...")
@@ -375,12 +397,7 @@ async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path
     audio = AudioFileClip(str(audio_path))
     total_dur = audio.duration
     audio.close()
-    words = text.split()
-    per_word = total_dur / max(1, len(words))
-    return [
-        {"word": w, "start": i * per_word, "end": (i + 1) * per_word}
-        for i, w in enumerate(words)
-    ]
+    return _estimate_word_timings(text, total_dur)
 
 
 def group_captions(word_timings: list[dict], words_per_chunk: int = 3) -> list[dict]:
@@ -523,69 +540,21 @@ def render_caption_image(text: str) -> np.ndarray:
 
 
 def get_background_music(temp_dir: Path, duration: float, preferred_style: str | None = None) -> Path | None:
-    """Recursively find custom MP3/WAV files inside music/ (including subfolders like music/darkaggressiveadrenalineslowed.mp3/)."""
+    """Recursively find real audio files inside music/ (including subfolders). No synthetic beats."""
     music_dir = Path("music")
     mood = (preferred_style or "").strip().lower()
     if music_dir.exists():
-        tracks = [p for p in list(music_dir.rglob("*.mp3")) + list(music_dir.rglob("*.wav")) if p.is_file()]
+        audio_exts = {".mp3", ".wav", ".m4a", ".ogg", ".aac"}
+        tracks = [p for p in music_dir.rglob("*") if p.is_file() and p.suffix.lower() in audio_exts]
         if tracks:
             exact = [t for t in tracks if mood and (mood == t.name.lower() or mood in t.stem.lower())]
             chosen = random.choice(exact) if exact else random.choice(tracks)
-            print(f"   Using custom phonk track: {chosen}")
+            print(f"   Using real phonk track: {chosen}")
             return chosen
-
-    # 4 distinct, 100% copyright-free phonk styles matched by mood if music/ folder is empty
-    styles = [
-        {"name": "dark", "bpm": 130, "bass": [55.0, 55.0, 49.0, 65.4], "cowbell": [587.3, 659.3, 523.3, 587.3]},
-        {"name": "aggressive", "bpm": 142, "bass": [43.7, 43.7, 51.9, 49.0], "cowbell": [698.5, 622.3, 523.3, 698.5]},
-        {"name": "adrenaline", "bpm": 146, "bass": [36.7, 43.7, 36.7, 49.0], "cowbell": [587.3, 784.0, 698.5, 587.3]},
-        {"name": "slowed", "bpm": 112, "bass": [32.7, 38.9, 43.7, 32.7], "cowbell": [523.3, 466.2, 392.0, 466.2]},
-    ]
-    style = next((s for s in styles if mood and s["name"] in mood), None) or random.choice(styles)
-    print(f"   Auto-selected phonk mood: {style['name']} ({style['bpm']} BPM)")
-
-    try:
-        import wave
-        sr = 44100
-        n_samples = int(sr * (duration + 1.0))
-        t = np.linspace(0, duration + 1.0, n_samples, endpoint=False)
-        beat_period = 60.0 / style["bpm"]
-        beat_idx = (t / beat_period).astype(int)
-        beat_phase = np.mod(t, beat_period)
-
-        # Punchy 808 kick + bassline that changes note every 2 beats
-        bass_notes = np.array(style["bass"])[(beat_idx // 2) % len(style["bass"])]
-        kick_env = np.exp(-beat_phase * 7.0)
-        kick_freq = bass_notes + 32.0 * np.exp(-beat_phase * 24.0)
-        kick = 0.72 * kick_env * np.sin(2 * np.pi * kick_freq * beat_phase)
-
-        # Signature phonk cowbell melody on off-beats
-        cb_notes = np.array(style["cowbell"])[beat_idx % len(style["cowbell"])]
-        half_phase = np.mod(t + beat_period / 2, beat_period)
-        cb_env = np.exp(-half_phase * 22.0)
-        cowbell = 0.16 * cb_env * (
-            np.sin(2 * np.pi * cb_notes * half_phase)
-            + 0.45 * np.sin(2 * np.pi * (cb_notes * 1.48) * half_phase)
-        )
-
-        # Dark atmospheric minor sub-pad
-        pad = 0.16 * (
-            np.sin(2 * np.pi * style["bass"][0] * t)
-            + 0.6 * np.sin(2 * np.pi * (style["bass"][0] * 1.189) * t)
-        )
-
-        mix = np.clip(kick + cowbell + pad, -0.95, 0.95)
-        pcm = (mix * 32767).astype(np.int16)
-        wav_path = temp_dir / "bg_phonk.wav"
-        with wave.open(str(wav_path), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sr)
-            wf.writeframes(pcm.tobytes())
-        return wav_path
-    except Exception as e:
-        print(f"   Skipping background music (safe fallback): {e}")
-        return None
+        else:
+            all_items = [str(p) for p in music_dir.rglob("*")]
+            print(f"   No real audio files found in music/ (found: {all_items}). Skipping background music.")
+    return None
 
 
 def assemble_video(
@@ -611,7 +580,7 @@ def assemble_video(
             bg_clip = audio_loop(bg_clip, duration=total_dur)
         else:
             bg_clip = bg_clip.subclip(0, total_dur)
-        bg_clip = bg_clip.volumex(0.45).audio_fadein(0.35).audio_fadeout(0.55)
+        bg_clip = bg_clip.volumex(0.50).audio_fadein(0.35).audio_fadeout(0.55)
         audio = CompositeAudioClip([voice_audio, bg_clip]).set_duration(total_dur)
     else:
         audio = voice_audio
