@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import os
 import tempfile
@@ -35,18 +36,245 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 VIDEO_W, VIDEO_H = 1080, 1920
 
 
-def generate_script(niche: str) -> dict:
-    """Generate a viral short-form script, visual search keywords, and social metadata using Gemini."""
+def _ig_graph_base(token: str) -> str:
+    """Use graph.instagram.com for Instagram Login tokens (IG...) and graph.facebook.com for Facebook tokens (EAA...)."""
+    return "https://graph.instagram.com/v21.0" if token.startswith("IG") else "https://graph.facebook.com/v21.0"
+
+
+def fetch_top_performers() -> list[str]:
+    """Fetch recent YouTube Shorts and Instagram Reels performance so Gemini can double down on winning topics."""
+    insights = []
+
+    # 1. Check last 10 YouTube videos (requires youtube.readonly scope; safely skipped if not granted)
+    if all(os.getenv(k) for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")):
+        try:
+            creds = Credentials(
+                token=None,
+                refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=os.environ["YOUTUBE_CLIENT_ID"],
+                client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+                scopes=[
+                    "https://www.googleapis.com/auth/youtube.upload",
+                    "https://www.googleapis.com/auth/youtube.readonly",
+                ],
+            )
+            youtube = build("youtube", "v3", credentials=creds)
+            ch = youtube.channels().list(part="contentDetails", mine=True).execute()
+            items = ch.get("items", [])
+            if items:
+                uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+                pl = youtube.playlistItems().list(part="contentDetails", playlistId=uploads_id, maxResults=10).execute()
+                vid_ids = [it["contentDetails"]["videoId"] for it in pl.get("items", [])]
+                if vid_ids:
+                    vids = youtube.videos().list(part="snippet,statistics", id=",".join(vid_ids)).execute()
+                    ranked = sorted(
+                        vids.get("items", []),
+                        key=lambda v: int(v.get("statistics", {}).get("viewCount", 0)),
+                        reverse=True,
+                    )
+                    for v in ranked[:5]:
+                        title = v["snippet"]["title"]
+                        views = int(v.get("statistics", {}).get("viewCount", 0))
+                        insights.append(f"YouTube: '{title}' ({views} views)")
+        except Exception as e:
+            print(f"   Skipping YouTube view analytics (safe fallback): {e}")
+
+    # 2. Check last 10 Instagram Reels if configured
+    if os.getenv("IG_ACCOUNT_ID") and os.getenv("IG_ACCESS_TOKEN"):
+        try:
+            ig_id = os.environ["IG_ACCOUNT_ID"]
+            token = os.environ["IG_ACCESS_TOKEN"]
+            base = _ig_graph_base(token)
+            resp = requests.get(
+                f"{base}/{ig_id}/media",
+                params={"fields": "caption,like_count,comments_count", "limit": 10, "access_token": token},
+                timeout=30,
+            )
+            if resp.ok:
+                posts = resp.json().get("data", [])
+                ranked = sorted(
+                    posts,
+                    key=lambda p: int(p.get("like_count", 0)) + int(p.get("comments_count", 0)),
+                    reverse=True,
+                )
+                for p in ranked[:5]:
+                    cap = (p.get("caption") or "").splitlines()[0][:80]
+                    likes = int(p.get("like_count", 0))
+                    if cap:
+                        insights.append(f"Instagram: '{cap}' ({likes} likes)")
+        except Exception as e:
+            print(f"   Skipping Instagram analytics (safe fallback): {e}")
+
+    return insights
+
+
+def fetch_trending_topics(niche: str) -> list[str]:
+    """Find currently trending viral short-form topics in the niche (100% free, safe fallback)."""
+    trends = []
+
+    # 1. Try YouTube Data API v3 for top-viewed recent Shorts in this niche (last 14 days)
+    if all(os.getenv(k) for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")):
+        try:
+            creds = Credentials(
+                token=None,
+                refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=os.environ["YOUTUBE_CLIENT_ID"],
+                client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+                scopes=[
+                    "https://www.googleapis.com/auth/youtube.upload",
+                    "https://www.googleapis.com/auth/youtube.readonly",
+                ],
+            )
+            youtube = build("youtube", "v3", credentials=creds)
+            since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            res = youtube.search().list(
+                part="snippet",
+                q=f"{niche} #shorts",
+                type="video",
+                videoDuration="short",
+                order="viewCount",
+                publishedAfter=since,
+                maxResults=5,
+            ).execute()
+            for item in res.get("items", []):
+                title = item.get("snippet", {}).get("title")
+                if title:
+                    trends.append(f"Trending YouTube Short: '{title}'")
+        except Exception as e:
+            print(f"   Skipping YouTube trend search (safe fallback): {e}")
+
+    # 2. Free public Reddit top weekly posts fallback (no API key needed)
+    if not trends:
+        try:
+            resp = requests.get(
+                "https://www.reddit.com/search.json",
+                params={"q": niche, "sort": "top", "t": "week", "limit": 5},
+                headers={"User-Agent": "AutoReelsBot/1.0"},
+                timeout=15,
+            )
+            if resp.ok:
+                for child in resp.json().get("data", {}).get("children", []):
+                    title = child.get("data", {}).get("title")
+                    if title:
+                        trends.append(f"Trending Topic: '{title[:100]}'")
+        except Exception as e:
+            print(f"   Skipping public trend fallback: {e}")
+
+    return trends
+
+
+def log_channel_growth() -> dict:
+    """Track YouTube & Instagram channel growth automatically and log to output/growth_log.json."""
+    snapshot = {
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "youtube": None,
+        "instagram": None,
+    }
+
+    if all(os.getenv(k) for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")):
+        try:
+            creds = Credentials(
+                token=None,
+                refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=os.environ["YOUTUBE_CLIENT_ID"],
+                client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+                scopes=[
+                    "https://www.googleapis.com/auth/youtube.upload",
+                    "https://www.googleapis.com/auth/youtube.readonly",
+                ],
+            )
+            youtube = build("youtube", "v3", credentials=creds)
+            ch = youtube.channels().list(part="statistics,snippet", mine=True).execute()
+            items = ch.get("items", [])
+            if items:
+                stats = items[0].get("statistics", {})
+                snapshot["youtube"] = {
+                    "channel": items[0].get("snippet", {}).get("title"),
+                    "subscribers": int(stats.get("subscriberCount", 0)),
+                    "total_views": int(stats.get("viewCount", 0)),
+                    "videos": int(stats.get("videoCount", 0)),
+                }
+                print(
+                    f"   [Growth] YouTube ({snapshot['youtube']['channel']}): "
+                    f"{snapshot['youtube']['subscribers']} subs | "
+                    f"{snapshot['youtube']['total_views']} views | "
+                    f"{snapshot['youtube']['videos']} videos"
+                )
+        except Exception as e:
+            print(f"   Skipping YouTube growth stats (safe fallback): {e}")
+
+    if os.getenv("IG_ACCOUNT_ID") and os.getenv("IG_ACCESS_TOKEN"):
+        try:
+            token = os.environ["IG_ACCESS_TOKEN"]
+            base = _ig_graph_base(token)
+            resp = requests.get(
+                f"{base}/{os.environ['IG_ACCOUNT_ID']}",
+                params={"fields": "username,followers_count,media_count", "access_token": token},
+                timeout=20,
+            )
+            if resp.ok:
+                d = resp.json()
+                snapshot["instagram"] = {
+                    "username": d.get("username"),
+                    "followers": int(d.get("followers_count", 0)),
+                    "posts": int(d.get("media_count", 0)),
+                }
+                print(
+                    f"   [Growth] Instagram (@{snapshot['instagram']['username']}): "
+                    f"{snapshot['instagram']['followers']} followers | "
+                    f"{snapshot['instagram']['posts']} posts"
+                )
+        except Exception as e:
+            print(f"   Skipping Instagram growth stats (safe fallback): {e}")
+
+    log_file = OUTPUT_DIR / "growth_log.json"
+    history = []
+    if log_file.exists():
+        try:
+            history = json.loads(log_file.read_text(encoding="utf-8"))
+        except Exception:
+            history = []
+    history.append(snapshot)
+    log_file.write_text(json.dumps(history[-90:], indent=2), encoding="utf-8")
+    return snapshot
+
+
+def generate_script(
+    niche: str,
+    top_performers: list[str] | None = None,
+    trending_topics: list[str] | None = None,
+) -> dict:
+    """Generate a viral short-form script using Gemini, guided by channel performance and live trends."""
     api_key = os.environ["GEMINI_API_KEY"]
     client = genai.Client(api_key=api_key)
 
+    analytics_block = ""
+    if top_performers:
+        joined = "\n".join(f"    - {line}" for line in top_performers)
+        analytics_block += f"""
+    Here are the channel's top-performing recent videos by views/engagement:
+{joined}
+    Analyze what made these topics and hooks get the most views, and double down on those winning patterns without repeating the exact same video.
+    """
+    if trending_topics:
+        joined_trends = "\n".join(f"    - {line}" for line in trending_topics)
+        analytics_block += f"""
+    Here are the MOST TRENDING viral topics in this niche right now:
+{joined_trends}
+    Use these live viral trends as inspiration so today's video rides current viewer demand.
+    """
+
     prompt = f"""
     Create one viral 30-to-40 second vertical short-form video script for the niche: "{niche}".
+    {analytics_block}
     Rules:
     - Start with a punchy 1-sentence hook that stops scrolling.
     - Keep sentences short, clear, and conversational (around 75-95 words total).
     - End with a quick call-to-action like "Follow for more."
-    - Provide 4 simple, visual Pexels stock video search keywords (1-2 words each, e.g., "dark city", "thinking person", "neon lights", "chess game").
+    - Provide 4 simple, visual Pixabay stock video search keywords (1-2 words each, e.g., "dark city", "thinking person", "neon lights", "chess game").
     - Return ONLY valid JSON with these exact keys:
       {{
         "title": "Catchy YouTube Shorts title under 70 chars #Shorts",
@@ -293,13 +521,14 @@ def upload_to_cloudinary(video_path: Path) -> str:
 
 
 def upload_to_instagram(video_url: str, caption: str):
-    """Publish Reel directly via Meta Instagram Graph API."""
+    """Publish Reel directly via Instagram Graph API (supports both Instagram Login & Facebook Login tokens)."""
     ig_id = os.environ["IG_ACCOUNT_ID"]
     token = os.environ["IG_ACCESS_TOKEN"]
+    base = _ig_graph_base(token)
 
     # 1. Create media container
     create_resp = requests.post(
-        f"https://graph.facebook.com/v21.0/{ig_id}/media",
+        f"{base}/{ig_id}/media",
         data={
             "media_type": "REELS",
             "video_url": video_url,
@@ -315,7 +544,7 @@ def upload_to_instagram(video_url: str, caption: str):
     # 2. Poll until Instagram finishes processing the video
     for _ in range(30):
         status_resp = requests.get(
-            f"https://graph.facebook.com/v21.0/{creation_id}",
+            f"{base}/{creation_id}",
             params={"fields": "status_code", "access_token": token},
             timeout=30,
         )
@@ -329,7 +558,7 @@ def upload_to_instagram(video_url: str, caption: str):
 
     # 3. Publish Reel
     pub_resp = requests.post(
-        f"https://graph.facebook.com/v21.0/{ig_id}/media_publish",
+        f"{base}/{ig_id}/media_publish",
         data={"creation_id": creation_id, "access_token": token},
         timeout=60,
     )
@@ -370,8 +599,17 @@ def main():
     niche = os.getenv("NICHE", "Psychology & Human Behavior Facts")
     voice = os.getenv("VOICE", "en-US-AndrewNeural")
 
+    print("0. Tracking channel growth, last 10 videos' views, and live trending topics...")
+    log_channel_growth()
+    top_performers = fetch_top_performers()
+    trending_topics = fetch_trending_topics(niche)
+    if top_performers:
+        print(f"   Found {len(top_performers)} top-performing examples from your channel.")
+    if trending_topics:
+        print(f"   Found {len(trending_topics)} live trending topics in '{niche}'.")
+
     print(f"1. Generating script for niche: {niche}")
-    data = generate_script(niche)
+    data = generate_script(niche, top_performers=top_performers, trending_topics=trending_topics)
     print(f"   Title: {data['title']}")
 
     with tempfile.TemporaryDirectory() as tmp:
