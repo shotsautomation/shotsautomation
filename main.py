@@ -24,6 +24,7 @@ from moviepy.editor import (
     CompositeVideoClip,
     ImageClip,
     VideoFileClip,
+    concatenate_audioclips,
     concatenate_videoclips,
 )
 from moviepy.audio.fx.all import audio_loop
@@ -305,11 +306,20 @@ def generate_script(
     - Keep every sentence razor-sharp, fast-paced, and dramatic (around 80-100 words total) to maximize watch time and dopamine retention.
     - End with a punchy twist or call-to-action like "Follow before you forget."
     - Provide 6 dramatic, high-energy Pixabay stock video search keywords (1-2 words each) in exact chronological order matching the flow of what the narrator is saying, so the visuals cut rapidly and match the spoken words.
+    - Structure the spoken narration as 4-6 short dramatic segments with expressive anime-narrator delivery:
+      - Use "whisper" for secret/creepy hooks (like leaning in close: "Listen closely...")
+      - Use "heavy" for loud, deep, impactful key revelations
+      - Use "excited" for fast, energetic build-up lines
     - Return ONLY valid JSON with these exact keys:
       {{
         "title": "Catchy YouTube Shorts title under 70 chars #Shorts",
         "script": "Full spoken voiceover script with no stage directions or emojis.",
-        "keywords": ["keyword1", "keyword2", "keyword3", "keyword4"],
+        "segments": [
+          {{"style": "whisper", "text": "Opening secret hook line."}},
+          {{"style": "excited", "text": "Fast energetic build-up."}},
+          {{"style": "heavy", "text": "Loud deep impactful truth."}}
+        ],
+        "keywords": ["keyword1", "keyword2", "keyword3", "keyword4", "keyword5", "keyword6"],
         "caption": "Engaging Instagram caption with 5 relevant hashtags",
         "phonk_style": "{music_instruction}"
       }}
@@ -355,14 +365,28 @@ def _estimate_word_timings(text: str, total_dur: float) -> list[dict]:
     return timings
 
 
-async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path) -> list[dict]:
-    """Generate deep/low-pitched MP3 voiceover with edge-tts, with exact audio-synced timings and gTTS fallback."""
-    voices_to_try = [voice, "en-US-ChristopherNeural", "en-US-GuyNeural"]
+VOICE_STYLE_PRESETS = {
+    "whisper": {"pitch": "-16Hz", "rate": "-6%", "volume": "-12%"},
+    "excited": {"pitch": "-3Hz", "rate": "+16%", "volume": "+15%"},
+    "heavy": {"pitch": "-14Hz", "rate": "+4%", "volume": "+30%"},
+}
+
+
+async def _synth_single_segment(text: str, voice: str, style: str, seg_path: Path) -> list[dict]:
+    """Synthesize one expressive voiceover segment with style-specific pitch/speed/loudness."""
+    preset = VOICE_STYLE_PRESETS.get(style, VOICE_STYLE_PRESETS["heavy"])
+    voices_to_try = [voice, "en-US-DavisNeural", "en-US-ChristopherNeural", "en-US-GuyNeural"]
     for v in voices_to_try:
         try:
-            communicate = edge_tts.Communicate(text, v, pitch="-10Hz", rate="+12%")
+            communicate = edge_tts.Communicate(
+                text,
+                v,
+                pitch=preset["pitch"],
+                rate=preset["rate"],
+                volume=preset["volume"],
+            )
             word_timings = []
-            with open(audio_path, "wb") as f:
+            with open(seg_path, "wb") as f:
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
                         f.write(chunk["data"])
@@ -374,30 +398,79 @@ async def generate_voiceover_and_timings(text: str, voice: str, audio_path: Path
                             "start": start_s,
                             "end": start_s + dur_s,
                         })
-            if audio_path.exists() and audio_path.stat().st_size > 1000:
-                audio = AudioFileClip(str(audio_path))
+            if seg_path.exists() and seg_path.stat().st_size > 800:
+                audio = AudioFileClip(str(seg_path))
                 total_dur = audio.duration
                 audio.close()
                 if not word_timings:
                     return _estimate_word_timings(text, total_dur)
-                # Normalize edge-tts timestamps to match exact MP3 duration so captions never drift ahead
                 last_end = max(w["end"] for w in word_timings)
-                if last_end > 0 and abs(last_end - total_dur) > 0.25:
+                if last_end > 0 and abs(last_end - total_dur) > 0.20:
                     ratio = total_dur / last_end
                     for w in word_timings:
                         w["start"] *= ratio
                         w["end"] *= ratio
                 return word_timings
         except Exception as e:
-            print(f"   edge-tts voice {v} failed ({e}), trying fallback...")
+            print(f"   edge-tts voice {v} ({style}) failed ({e}), trying fallback...")
 
     # Guaranteed free fallback using gTTS if Microsoft blocks GitHub runner IP
-    print("   Using free gTTS fallback for voiceover...")
-    gTTS(text=text, lang="en", slow=False).save(str(audio_path))
-    audio = AudioFileClip(str(audio_path))
+    print(f"   Using free gTTS fallback for segment ({style})...")
+    gTTS(text=text, lang="en", slow=False).save(str(seg_path))
+    audio = AudioFileClip(str(seg_path))
     total_dur = audio.duration
     audio.close()
     return _estimate_word_timings(text, total_dur)
+
+
+async def generate_voiceover_and_timings(
+    text: str,
+    voice: str,
+    audio_path: Path,
+    segments: list[dict] | None = None,
+) -> list[dict]:
+    """Generate expressive anime-style heavy/excited/whisper voiceover with exact synced word timings."""
+    valid_segments = [
+        s for s in (segments or []) if isinstance(s, dict) and str(s.get("text", "")).strip()
+    ]
+    if not valid_segments:
+        valid_segments = [{"style": "heavy", "text": text}]
+
+    seg_clips = []
+    all_timings = []
+    offset = 0.0
+    tmp_dir = audio_path.parent
+
+    for idx, seg in enumerate(valid_segments):
+        seg_text = str(seg["text"]).strip()
+        seg_style = str(seg.get("style", "heavy")).strip().lower()
+        seg_path = tmp_dir / f"seg_{idx}.mp3"
+        seg_timings = await _synth_single_segment(seg_text, voice, seg_style, seg_path)
+
+        clip = AudioFileClip(str(seg_path))
+        # Extra punch on heavy lines, softer intimate level on whisper lines
+        if seg_style == "heavy":
+            clip = clip.volumex(1.22)
+        elif seg_style == "whisper":
+            clip = clip.volumex(0.88)
+        else:
+            clip = clip.volumex(1.08)
+
+        for w in seg_timings:
+            all_timings.append({
+                "word": w["word"],
+                "start": w["start"] + offset,
+                "end": w["end"] + offset,
+            })
+        offset += clip.duration
+        seg_clips.append(clip)
+
+    combined = concatenate_audioclips(seg_clips)
+    combined.write_audiofile(str(audio_path), fps=44100, logger=None)
+    for c in seg_clips:
+        c.close()
+    combined.close()
+    return all_timings
 
 
 def group_captions(word_timings: list[dict], words_per_chunk: int = 3) -> list[dict]:
@@ -580,7 +653,7 @@ def assemble_video(
             bg_clip = audio_loop(bg_clip, duration=total_dur)
         else:
             bg_clip = bg_clip.subclip(0, total_dur)
-        bg_clip = bg_clip.volumex(0.15).audio_fadein(0.35).audio_fadeout(0.55)
+        bg_clip = bg_clip.volumex(0.13).audio_fadein(0.35).audio_fadeout(0.55)
         audio = CompositeAudioClip([voice_audio, bg_clip]).set_duration(total_dur)
     else:
         audio = voice_audio
@@ -759,7 +832,7 @@ def main():
         niche, is_anime = base_niche, False
     else:
         niche, is_anime = random.choice(TOPIC_THEMES)
-    voice = os.getenv("VOICE", "en-US-AndrewNeural")
+    voice = os.getenv("VOICE", "en-US-DavisNeural")
 
     print(f"0. Selected today's theme: {niche} (anime_mode={is_anime})")
     print("   Tracking channel growth, last 10 videos' views, and live trending topics...")
@@ -781,8 +854,10 @@ def main():
         audio_path = tmp_dir / "voiceover.mp3"
         out_video = OUTPUT_DIR / "reel.mp4"
 
-        print("2. Generating voiceover + word timings (edge-tts)...")
-        timings = asyncio.run(generate_voiceover_and_timings(data["script"], voice, audio_path))
+        print("2. Generating expressive anime-style heavy/excited/whisper voiceover...")
+        timings = asyncio.run(
+            generate_voiceover_and_timings(data["script"], voice, audio_path, segments=data.get("segments"))
+        )
         captions = group_captions(timings, words_per_chunk=2)
 
         print(f"3. Fetching animated/HD clips from Pixabay (anime_mode={is_anime}) for: {data['keywords']}")
